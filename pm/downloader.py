@@ -81,6 +81,26 @@ _OPENER = urllib.request.build_opener(
 )
 
 
+# --- optional GitHub accelerator (env-gated; default off; bytes remain sha256-guarded) ---
+_GH_PROXY_PREFIX = os.environ.get("HERMES_PM_GH_PROXY", "").strip().rstrip("/")
+
+
+def _accelerated(url: str) -> str:
+    """Rewrite GitHub URLs through HERMES_PM_GH_PROXY (e.g. an xget instance).
+
+    Off unless the env var is set; sha256 verification is unchanged either way.
+    """
+    if not _GH_PROXY_PREFIX:
+        return url
+    if url.startswith("https://github.com/"):
+        return _GH_PROXY_PREFIX + "/" + url[len("https://github.com/"):]
+    if url.startswith("https://raw.githubusercontent.com/"):
+        parts = url[len("https://raw.githubusercontent.com/"):].split("/", 3)
+        if len(parts) == 4:
+            return "/".join((_GH_PROXY_PREFIX, parts[0], parts[1], "raw", parts[2], parts[3]))
+    return url
+
+
 class DownloadError(RuntimeError):
     """Base class for downloader failures."""
 
@@ -412,7 +432,7 @@ class Download:
     def _probe(self, url: str) -> _Remote:
         def request():
             self._check_pause()
-            req = urllib.request.Request(url, headers={**_UA, "Range": "bytes=0-0"})
+            req = urllib.request.Request(_accelerated(url), headers={**_UA, "Range": "bytes=0-0"})
             with _OPENER.open(req, timeout=60) as response:
                 etag = _strong_etag(response)
                 if response.status == 206:
@@ -534,7 +554,7 @@ class Download:
                 headers = {**_UA, "Range": f"bytes={start}-{end - 1}"}
                 if remote.etag:
                     headers["If-Range"] = remote.etag
-                request = urllib.request.Request(source.url, headers=headers)
+                request = urllib.request.Request(_accelerated(source.url), headers=headers)
                 with _OPENER.open(request, timeout=120) as response, part.open("r+b") as stream:
                     _validate_range(response, start, end, remote.total)
                     if remote.etag and _strong_etag(response) != remote.etag:
@@ -600,7 +620,7 @@ class Download:
         part = self.partials_dir / f"{key}.part"
         side = self.partials_dir / f"{key}.ranges"
         covered: _Ranges = []
-        request = urllib.request.Request(source.url, headers=_UA)
+        request = urllib.request.Request(_accelerated(source.url), headers=_UA)
         try:
             with _OPENER.open(request, timeout=120) as response, part.open("wb") as stream:
                 if response.status != 200:
