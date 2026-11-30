@@ -36,9 +36,20 @@ class FeishuChoiceCardsMixin:
     def _init_choice_card_state(self) -> None:
         # clarify_id -> {session_key, message_id, chat_id, question}
         self._clarify_state: dict[str, dict[str, str]] = {}
+        # clarify_id -> message_id, kept past the state pop so an expiry retire can still
+        # reach the card when a racing tap already cleared the state entry.
+        self._clarify_message_ids: dict[str, str] = {}
         # picker_id -> {session_key, message_id, chat_id, body, choices, on_choice_selected, metadata}
         self._choice_picker_state: dict[int, dict[str, Any]] = {}
         self._choice_picker_counter = itertools.count(1)
+
+    def _clarify_ids(self) -> dict[str, str]:
+        """clarify_id -> message_id, created lazily so an adapter built before this patch
+        (or a test double) never raises AttributeError inside the retire path."""
+        ids = getattr(self, "_clarify_message_ids", None)
+        if ids is None:
+            ids = self._clarify_message_ids = {}
+        return ids
 
     # --- clarify ---
     async def send_clarify(
@@ -72,12 +83,23 @@ class FeishuChoiceCardsMixin:
                                     {"hermes_clarify_action": "other", "clarify_id": clarify_id}))
         card = self._clarify_card(body, "blue", actions=actions)
         try:
-            return await self._send_interactive_card(
+            result = await self._send_interactive_card(
                 chat_id, card, metadata, "send_clarify failed", state_map=self._clarify_state,
                 state_id=clarify_id, session_key=session_key, extra_state={"question": str(question)})
         except Exception as exc:
             logger.warning("[Feishu] send_clarify failed: %s", exc, exc_info=True)
             return SendResult(success=False, error=str(exc))
+        if result.success:
+            message_id = str((self._clarify_state.get(clarify_id) or {}).get("message_id") or "")
+            if message_id:
+                self._clarify_ids()[clarify_id] = message_id
+            else:
+                # Without this the expiry retire returns early and the card keeps its buttons
+                # forever, silently — log it loudly so the send path gets fixed.
+                logger.warning(
+                    "[Feishu] send_clarify %s sent without a message_id; this card cannot be retired on expiry",
+                    clarify_id)
+        return result
 
     @staticmethod
     def _clarify_card(body: str, template: str, *, actions: Optional[list] = None) -> dict[str, Any]:
@@ -92,14 +114,35 @@ class FeishuChoiceCardsMixin:
     def _settled_clarify_card(cls, state: dict[str, str], line: str, template: str) -> dict[str, Any]:
         return cls._clarify_card(f"{state.get('question', '')}\n\n{line}", template)
 
+    @staticmethod
+    def _toast_response(text: str, kind: str = "warning") -> Any:
+        """Transient toast for a tap on a card that already settled (no card rewrite)."""
+        from plugins.platforms.feishu import adapter as facade
+
+        if facade.P2CardActionTriggerResponse is None:
+            return None
+        response = facade.P2CardActionTriggerResponse()
+        try:
+            from lark_oapi.event.callback.model.p2_card_action_trigger import CallBackToast
+
+            toast = CallBackToast()
+            toast.type = kind
+            toast.content = text
+            response.toast = toast
+        except Exception:  # pragma: no cover - SDK without toast support
+            logger.debug("[Feishu] Toast unavailable for settled clarify card", exc_info=True)
+        return response
+
     def _handle_clarify_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
         """Answer a clarify from a tap and return the settled card inline (syncs every client).
         ``resolve_gateway_clarify`` is a locked Event set, safe from the SDK callback thread."""
         clarify_id = str(action_value.get("clarify_id") or "")
         state = self._clarify_state.get(clarify_id)
         if not state:
-            logger.debug("[Feishu] Clarify %s already resolved or unknown", clarify_id or "<missing>")
-            return self._card_response()
+            # The clarify already ended (answered, timed out, /new). Say so instead of
+            # returning an empty response the user reads as "the button is broken".
+            logger.info("[Feishu] Clarify %s tapped after it settled", clarify_id or "<missing>")
+            return self._toast_response(t("gateway.clarify.expired"))
         checked = self._validate_card_action(event=event, state=state, label="clarify", ident=clarify_id)
         if checked is None:
             return self._card_response()
@@ -111,10 +154,12 @@ class FeishuChoiceCardsMixin:
         if entry is None or entry.session_key != state.get("session_key"):
             # The wait ended (timeout, /new) before the retire reached this card.
             self._clarify_state.pop(clarify_id, None)
+            self._clarify_ids().pop(clarify_id, None)
             return self._card_response(self._settled_clarify_card(state, t("gateway.clarify.expired"), "grey"))
         if token == "other":
             # State stays so the typed answer's retire_clarify_card can settle this card.
             if not clarify_gateway.mark_awaiting_text(clarify_id):
+                self._clarify_ids().pop(clarify_id, None)
                 return self._card_response(self._settled_clarify_card(state, t("gateway.clarify.expired"), "grey"))
             awaiting = t("platform.feishu.clarify.awaiting_typed", user=user_name)
             return self._card_response(self._settled_clarify_card(state, f"*{awaiting}*", "blue"))
@@ -126,8 +171,10 @@ class FeishuChoiceCardsMixin:
             return self._card_response()  # a concurrent tap won
         answer = str(choices[int(token)])
         if not clarify_gateway.resolve_gateway_clarify(clarify_id, answer):
+            self._clarify_ids().pop(clarify_id, None)
             return self._card_response(self._settled_clarify_card(state, t("gateway.clarify.expired"), "grey"))
         logger.info("Feishu clarify button resolved (id=%s, choice=%r, user=%s)", clarify_id, answer, user_name)
+        self._clarify_ids().pop(clarify_id, None)
         return self._card_response(self._settled_clarify_card(state, f"**{user_name}:** {answer}", "green"))
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
@@ -135,16 +182,26 @@ class FeishuChoiceCardsMixin:
         typed answer): rewrite the card button-less. The state pop runs before the first await, so a
         tap racing this call is refused."""
         state = self._clarify_state.pop(clarify_id, None)
-        if not state or not state.get("message_id") or not self._client:
+        # Fall back to the message_id captured at send time: a tap racing this call may already
+        # have popped the state entry, and without the id the card keeps its buttons forever.
+        message_id = str((state or {}).get("message_id") or self._clarify_ids().get(clarify_id) or "")
+        if not message_id or not self._client:
+            logger.warning(
+                "[Feishu] Clarify card %s not retired: message_id=%r client=%s state=%s",
+                clarify_id, message_id, bool(self._client), bool(state))
             return
         from plugins.platforms.feishu import adapter as facade
 
-        card = self._settled_clarify_card(state, notice, "grey")
+        card = self._settled_clarify_card(state or {}, notice, "grey")
         body = facade._sdk_build(facade.PatchMessageRequestBody, content=json.dumps(card, ensure_ascii=False))
-        request = facade._sdk_build(facade.PatchMessageRequest, message_id=state["message_id"], request_body=body)
+        request = facade._sdk_build(facade.PatchMessageRequest, message_id=message_id, request_body=body)
         response = await self._run_blocking(self._client.im.v1.message.patch, request)
         if not self._response_succeeded(response):
-            logger.debug("[Feishu] Retiring clarify card %s rejected: code=%s", clarify_id, getattr(response, "code", None))
+            logger.warning(
+                "[Feishu] Retiring clarify card %s rejected: code=%s msg=%s",
+                clarify_id, getattr(response, "code", None), getattr(response, "msg", None))
+        else:
+            self._clarify_ids().pop(clarify_id, None)
 
     # --- finite-choice picker ---
     async def send_choice_picker(
